@@ -404,8 +404,8 @@ export async function cmdInspectPackage(
     const latestVersion = detail.package.latestVersion ?? tags.latest ?? null;
     const taggedVersion = options.tag ? (tags[options.tag] ?? null) : null;
     if (options.tag && !taggedVersion) {
-      spinner.stop();
-      fail(`Unknown tag "${options.tag}"`);
+      spinner.fail(`Unknown tag "${options.tag}"`);
+      return;
     }
     const requestedVersion = options.version ?? taggedVersion ?? null;
 
