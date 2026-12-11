@@ -1,0 +1,112 @@
+name: proof package inspect unknown tag
+
+# Fork-only proof: build the CLI at the base and at the fix, serve a fixture
+# registry on localhost, and run `clawhub package inspect demo --tag missing`.
+
+on:
+  push:
+    branches: [proof/ch-5273-cli]
+
+permissions:
+  contents: read
+
+jobs:
+  transcript:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      BASE_SHA: 7a6cd3040325c614208b8c87a6b43857dbeb4a0e
+      HEAD_SHA: cb5853e5a473163fbc7b7bdf9c31ded5e772acab
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.22.1
+
+      - uses: ./.github/actions/setup-bun
+
+      - name: Start fixture registry
+        run: |
+          cat > "$RUNNER_TEMP/fixture-registry.mjs" <<'EOF'
+          import { createServer } from "node:http";
+          import { appendFileSync } from "node:fs";
+          const log = process.argv[2];
+          const detail = {
+            package: {
+              name: "demo",
+              displayName: "Demo",
+              family: "code-plugin",
+              runtimeId: "demo.plugin",
+              channel: "community",
+              isOfficial: false,
+              summary: null,
+              latestVersion: "2.0.0",
+              createdAt: 1,
+              updatedAt: 2,
+              tags: { latest: "2.0.0" },
+              compatibility: null,
+            },
+            owner: null,
+          };
+          createServer((req, res) => {
+            const url = new URL(req.url ?? "/", "http://127.0.0.1");
+            appendFileSync(log, `${req.method} ${url.pathname}${url.search}\n`);
+            const send = (status, body) => {
+              res.writeHead(status, { "Content-Type": "application/json" });
+              res.end(JSON.stringify(body));
+            };
+            if (req.method === "GET" && url.pathname === "/api/v1/packages/demo") return send(200, detail);
+            send(404, { error: `Unhandled ${req.method} ${url.pathname}` });
+          }).listen(4555, "127.0.0.1");
+          EOF
+          : > "$RUNNER_TEMP/requests.log"
+          nohup node "$RUNNER_TEMP/fixture-registry.mjs" "$RUNNER_TEMP/requests.log" > "$RUNNER_TEMP/server.out" 2>&1 &
+          for i in $(seq 1 50); do
+            curl -s -o /dev/null http://127.0.0.1:4555/ && break
+            sleep 0.2
+          done
+          curl -s http://127.0.0.1:4555/api/v1/packages/demo; echo
+          : > "$RUNNER_TEMP/requests.log"
+
+      - name: Build and run at base and head
+        run: |
+          set +e
+          run_cli() {
+            local label="$1" tag="$2"
+            local work="$RUNNER_TEMP/work-$label-$tag"
+            mkdir -p "$work"
+            : > "$RUNNER_TEMP/requests.log"
+            env -u FORCE_COLOR CLAWHUB_CONFIG_PATH="$work/config.json" \
+              node packages/clawhub/bin/clawdhub.js --workdir "$work" \
+              --registry http://127.0.0.1:4555 --no-input \
+              package inspect demo --tag "$tag" \
+              > "$work/stdout" 2> "$work/stderr" < /dev/null
+            local status=$?
+            echo "===== $label: clawhub package inspect demo --tag $tag ====="
+            echo "--- stdout ($(wc -c < "$work/stdout") bytes, cat -v) ---"
+            cat -v "$work/stdout"
+            echo "--- stderr ($(wc -c < "$work/stderr") bytes, cat -v) ---"
+            cat -v "$work/stderr"
+            echo "--- exit status: $status ---"
+            echo "--- fixture registry requests ---"
+            cat "$RUNNER_TEMP/requests.log"
+            echo
+          }
+          echo "runner: $(lsb_release -ds 2>/dev/null) $(uname -m); node $(node -v); bun $(bun -v)"
+          for leg in base head; do
+            if [ "$leg" = base ]; then sha="$BASE_SHA"; else sha="$HEAD_SHA"; fi
+            git checkout -q --detach "$sha" || exit 2
+            echo "##### $leg: $(git rev-parse HEAD) #####"
+            git log -1 --format='%s'
+            bun run --cwd packages/schema build > "$RUNNER_TEMP/build-$leg.log" 2>&1 || { cat "$RUNNER_TEMP/build-$leg.log"; exit 2; }
+            bun run --cwd packages/clawhub build >> "$RUNNER_TEMP/build-$leg.log" 2>&1 || { cat "$RUNNER_TEMP/build-$leg.log"; exit 2; }
+            echo "clawhub CLI $(node -p "require('./packages/clawhub/package.json').version")"
+            sha256sum packages/clawhub/dist/cli/commands/packages.js
+            run_cli "$leg" missing
+            run_cli "$leg" latest
+          done
