@@ -1,0 +1,111 @@
+name: proof prefix search empty page with cursor
+
+# Fork-only proof: build the CLI at the base and at the fix, serve a fixture
+# registry on localhost, and run `clawhub search demo --prefix` page by page.
+
+on:
+  push:
+    branches: [proof/ch-PC1-cli]
+
+permissions:
+  contents: read
+
+jobs:
+  transcript:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      BASE_SHA: 7a6cd3040325c614208b8c87a6b43857dbeb4a0e
+      HEAD_SHA: 3678b74e593d59705e83865979e01f6b2bc7a5b7
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.22.1
+
+      - uses: ./.github/actions/setup-bun
+
+      - name: Start fixture registry
+        run: |
+          cat > "$RUNNER_TEMP/fixture-registry.mjs" <<'EOF'
+          import { createServer } from "node:http";
+          import { appendFileSync } from "node:fs";
+          const log = process.argv[2];
+          const visible = {
+            ownerHandle: "alice",
+            slug: "demo-one",
+            displayName: "Demo One",
+            summary: "Demo skill",
+            tags: {},
+            stats: {},
+            createdAt: 1,
+            updatedAt: 2,
+            latestVersion: { version: "1.0.0", createdAt: 2, changelog: "Initial" },
+          };
+          createServer((req, res) => {
+            const url = new URL(req.url ?? "/", "http://127.0.0.1");
+            appendFileSync(log, `${req.method} ${url.pathname}${url.search}\n`);
+            const send = (status, body) => {
+              res.writeHead(status, { "Content-Type": "application/json" });
+              res.end(JSON.stringify(body));
+            };
+            if (req.method === "GET" && url.pathname === "/api/v1/skills") {
+              const prefix = url.searchParams.get("prefix");
+              const cursor = url.searchParams.get("cursor");
+              if (prefix === "demo" && cursor === null) return send(200, { items: [], nextCursor: "c2" });
+              if (prefix === "demo" && cursor === "c2") return send(200, { items: [visible], nextCursor: null });
+              if (prefix === "none" && cursor === null) return send(200, { items: [], nextCursor: null });
+            }
+            send(404, { error: `Unhandled ${req.method} ${url.pathname}${url.search}` });
+          }).listen(4555, "127.0.0.1");
+          EOF
+          : > "$RUNNER_TEMP/requests.log"
+          nohup node "$RUNNER_TEMP/fixture-registry.mjs" "$RUNNER_TEMP/requests.log" > "$RUNNER_TEMP/server.out" 2>&1 &
+          for i in $(seq 1 50); do
+            curl -s -o /dev/null http://127.0.0.1:4555/ && break
+            sleep 0.2
+          done
+          curl -s 'http://127.0.0.1:4555/api/v1/skills?prefix=demo&limit=25'; echo
+          : > "$RUNNER_TEMP/requests.log"
+
+      - name: Build and run at base and head
+        run: |
+          set +e
+          unset FORCE_COLOR NO_COLOR
+          run_cli() {
+            local label="$1" args="$2"
+            rm -rf /tmp/pc1 && mkdir -p /tmp/pc1/work /tmp/pc1/config
+            : > "$RUNNER_TEMP/requests.log"
+            local cmd="CLAWHUB_CONFIG_PATH=/tmp/pc1/config/config.json node packages/clawhub/bin/clawdhub.js --workdir /tmp/pc1/work --registry http://127.0.0.1:4555 --no-input search $args"
+            bash -c "$cmd" > "$RUNNER_TEMP/stdout" 2> "$RUNNER_TEMP/stderr" < /dev/null
+            local status=$?
+            echo "===== $label ====="
+            echo "\$ $cmd"
+            echo "--- stdout ($(wc -c < "$RUNNER_TEMP/stdout") bytes, cat -v) ---"
+            cat -v "$RUNNER_TEMP/stdout"
+            echo "--- stderr ($(wc -c < "$RUNNER_TEMP/stderr") bytes, cat -v) ---"
+            cat -v "$RUNNER_TEMP/stderr"
+            echo "--- exit status: $status ---"
+            echo "--- fixture registry requests ---"
+            cat "$RUNNER_TEMP/requests.log"
+            echo
+          }
+          echo "runner: $(lsb_release -ds 2>/dev/null) $(uname -m); node $(node -v); bun $(bun -v)"
+          for leg in base head; do
+            if [ "$leg" = base ]; then sha="$BASE_SHA"; else sha="$HEAD_SHA"; fi
+            git checkout -q --detach "$sha" || exit 2
+            echo "##### $leg: $(git rev-parse HEAD) #####"
+            git log -1 --format='%s'
+            bun run --cwd packages/schema build > "$RUNNER_TEMP/build-$leg.log" 2>&1 || { cat "$RUNNER_TEMP/build-$leg.log"; exit 2; }
+            bun run --cwd packages/clawhub build >> "$RUNNER_TEMP/build-$leg.log" 2>&1 || { cat "$RUNNER_TEMP/build-$leg.log"; exit 2; }
+            echo "clawhub CLI $(node -p "require('./packages/clawhub/package.json').version")"
+            sha256sum packages/clawhub/dist/cli/commands/skills.js
+            run_cli "$leg: page 1" "demo --prefix"
+            run_cli "$leg: page 2" "demo --prefix --cursor c2"
+            run_cli "$leg: control, empty last page" "none --prefix"
+          done
